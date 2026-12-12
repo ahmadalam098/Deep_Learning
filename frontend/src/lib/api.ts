@@ -55,9 +55,32 @@ export function validateFile(file: File): string | null {
   return null;
 }
 
+// Vercel only accepts request bodies up to about 4.5 MB, so bigger photos are shrunk in the
+// browser first. The model works on 512 px anyway (see backend preprocessing), so this loses nothing.
+const SHRINK_ABOVE_BYTES = 3 * 1024 * 1024;
+const SHRINK_MAX_SIDE = 1600;
+
+async function shrinkIfLarge(file: File): Promise<File> {
+  if (file.size <= SHRINK_ABOVE_BYTES) return file;
+  try {
+    const bitmap = await createImageBitmap(file); // applies the EXIF rotation of phone photos
+    const scale = Math.min(1, SHRINK_MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d")?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/jpeg", 0.9));
+    if (blob && blob.size < file.size) return new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", { type: "image/jpeg" });
+  } catch {
+    /* could not shrink: send the original and let the server decide */
+  }
+  return file;
+}
+
 export async function predict(file: File, plant: PlantId): Promise<PredictResponse> {
   const form = new FormData();
-  form.append("file", file);
+  form.append("file", await shrinkIfLarge(file));
   form.append("plant", plant); // which model to use
 
   let res: Response;
@@ -68,7 +91,9 @@ export async function predict(file: File, plant: PlantId): Promise<PredictRespon
   }
 
   if (!res.ok) {
-    let detail = "Something went wrong. Please try again.";
+    let detail = res.status === 413
+      ? `This photo is too large for the server. Please choose a smaller one (under ${MAX_MB} MB).`
+      : "Something went wrong. Please try again.";
     try {
       detail = (await res.json()).detail ?? detail;
     } catch {
